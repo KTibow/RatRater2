@@ -1,11 +1,9 @@
 <script lang="ts">
-  import { BlobReader, BlobWriter, TextWriter, ZipReader } from "@zip.js/zip.js";
   import iconMenu from "@ktibow/iconset-ic/outline-more-vert";
   import iconCode from "@ktibow/iconset-ic/outline-code";
   import iconFile from "@ktibow/iconset-ic/outline-description";
   import iconPlay from "@ktibow/iconset-ic/outline-play-arrow";
   import { Icon } from "m3-svelte";
-  import { tick } from "svelte";
   import { fade, slide } from "svelte/transition";
   import {
     Button,
@@ -20,12 +18,9 @@
   import { arrayBufferToBinaryString } from "$lib/binaryString";
   import { hash } from "$lib/hash";
   import { file, view, type Loaded } from "$lib/state";
-  import {
-    hasEntryData,
-    isClassPath,
-    stripTrailingSlash,
-    type LoadedEntry,
-  } from "$lib/zipEntries";
+  import { classKey, isClassPath } from "$lib/zipEntries";
+  import DecompileWorker from "./decompile.worker?worker";
+  import type { Decompiler, Request, Response } from "./decompile.worker";
 
   export let contentIn: string | undefined;
   export let contentOut: string | undefined;
@@ -38,23 +33,18 @@
   $: contentOut = (showDecompiled && decompiledContent) || undefined;
 
   const decompileMethods = [
-    { id: "forgeflower-single", text: "FernFlower\n(.class)" },
-    { id: "quiltflower-single", text: "QuiltFlower\n(.class)" },
-    { id: "procyon-single", text: "Procyon\n(.class)" },
+    { id: "vf-single", text: "Vineflower\n(.class)" },
     { id: "cfr-single", text: "CFR\n(.class)" },
-    { id: "forgeflower-all", text: "FernFlower\n(.jar)" },
-    { id: "quiltflower-all", text: "QuiltFlower\n(.jar)" },
-    { id: "procyon-all", text: "Procyon\n(.jar)" },
+    { id: "procyon-single", text: "Procyon\n(.class)" },
+    { id: "vf-all", text: "Vineflower\n(.jar)" },
     { id: "cfr-all", text: "CFR\n(.jar)" },
+    { id: "procyon-all", text: "Procyon\n(.jar)" },
   ];
   let dialogOpen = false;
-  let decompileMethod = "cfr-single";
-  let hotServer: string | undefined;
+  let decompileMethod = "vf-single";
   const openDialog = () => {
     dialogOpen = true;
     menuOpen = false;
-    hotServer = "https://ratrater2-back.fly.dev";
-    fetch(hotServer);
   };
 
   let snackbar: ReturnType<typeof Snackbar>;
@@ -68,47 +58,43 @@
       console.error("failed to update cache", e);
     }
   };
-  const getEntry = (entries: LoadedEntry[], path: string) =>
-    entries.find((entry) => entry.filename === path || entry.filename === "/" + path);
-  const getJavaCandidates = (path: string) => {
-    const javaPath = stripTrailingSlash(path).replace(/\.class$/i, ".java");
-    return path.endsWith("/") ? [javaPath, javaPath + "/"] : [javaPath];
-  };
+  // Runs in a worker that's thrown away after, so a class that hangs the
+  // decompiler can be stopped.
+  const runWorker = (request: Request) =>
+    new Promise<Record<string, string>>((resolve, reject) => {
+      const worker = new DecompileWorker();
+      const timeout = setTimeout(() => {
+        worker.terminate();
+        reject(new Error("timed out"));
+      }, 5 * 60_000);
+      worker.onmessage = ({ data }: MessageEvent<Response>) => {
+        clearTimeout(timeout);
+        worker.terminate();
+        if (data.ok) resolve(data.results);
+        else reject(new Error(data.error));
+      };
+      worker.onerror = (e) => {
+        clearTimeout(timeout);
+        worker.terminate();
+        reject(e);
+      };
+      worker.postMessage(request, [request.jar]);
+    });
   const runDecompile = async () => {
     snackbar.show({ message: "Decompiling..." });
-    const form = new FormData(),
-      server = hotServer,
-      decompiler = decompileMethod.split("-")[0],
-      decompileScope = decompileMethod.split("-")[1],
+    const [decompiler, decompileScope] = decompileMethod.split("-") as [Decompiler, string],
       pinnedRaw = contentIn as string,
       pinnedFile = $view.editorFile as string,
-      pinnedEntries = ($file as Loaded).entries;
+      { entries, data } = $file as Loaded;
     dialogOpen = false;
-    hotServer = undefined;
 
-    if (decompileScope == "all") {
-      form.set("file", ($file as Loaded).file, "file.jar");
-    } else {
-      const entry = getEntry(pinnedEntries, pinnedFile);
-      if (!entry) {
-        snackbar.show({ message: "Failed to decompile" });
-        return;
-      }
-      const blob = await entry.getData(new BlobWriter());
-      form.set("file", blob, "file.class");
-    }
-
-    let response;
+    let results: Record<string, string>;
     try {
-      response = await fetch(`${server}/decompile?decompiler=${decompiler}`, {
-        method: "POST",
-        body: form,
+      results = await runWorker({
+        decompiler,
+        jar: data.slice(0),
+        target: decompileScope == "single" ? classKey(pinnedFile) : undefined,
       });
-      if (!response.ok) {
-        snackbar.show({ message: "Failed to decompile" });
-        console.error(response);
-        return;
-      }
     } catch (e) {
       snackbar.show({ message: "Failed to decompile" });
       console.error(e);
@@ -116,42 +102,26 @@
     }
 
     if (decompileScope == "all") {
-      snackbar.show({ message: "Loading decompiled..." });
-      await tick();
-      const outputZip = new ZipReader(new BlobReader(await response.blob()));
-      try {
-        const outputEntries = (await outputZip.getEntries()).filter(
-          hasEntryData,
-        );
-        const outputEntriesByName = new Map(
-          outputEntries.map((entry) => [entry.filename, entry]),
-        );
-
-        await Promise.all(
-          pinnedEntries.map(async (entry) => {
-            if (!isClassPath(entry.filename)) return;
-            const decompiledFile = getJavaCandidates(entry.filename)
-              .map((candidate) => outputEntriesByName.get(candidate))
-              .find(Boolean);
-            if (!decompiledFile) return;
-            const [rawData, decompiled] = await Promise.all([
-              entry.arrayBuffer(),
-              decompiledFile.getData(new TextWriter()),
-            ]);
-            const raw = arrayBufferToBinaryString(rawData);
-            addToCache(raw, decompiled);
-            if (entry.filename == pinnedFile) {
-              decompiledContent = decompiled;
-              showDecompiled = true;
-            }
-          }),
-        );
-      } finally {
-        await outputZip.close().catch(() => {});
-      }
+      await Promise.all(
+        entries.map(async (entry) => {
+          if (!isClassPath(entry.filename)) return;
+          const decompiled = results[classKey(entry.filename)];
+          if (!decompiled) return;
+          addToCache(arrayBufferToBinaryString(await entry.arrayBuffer()), decompiled);
+          if (entry.filename == pinnedFile || entry.filename == "/" + pinnedFile) {
+            decompiledContent = decompiled;
+            showDecompiled = true;
+          }
+        }),
+      );
     } else {
-      decompiledContent = await response.text();
-      addToCache(pinnedRaw, decompiledContent);
+      const decompiled = Object.values(results)[0];
+      if (!decompiled) {
+        snackbar.show({ message: "Failed to decompile" });
+        return;
+      }
+      decompiledContent = decompiled;
+      addToCache(pinnedRaw, decompiled);
       showDecompiled = true;
     }
     snackbar.show({ message: "Decompiled!" });
@@ -186,7 +156,7 @@
   {/if}
 </div>
 <Dialog bind:open={dialogOpen} headline="Start decompiling">
-  <div class="grid grid-cols-4 gap-2">
+  <div class="grid grid-cols-3 gap-2">
     {#each decompileMethods as method}
       <input
         type="radio"
@@ -205,7 +175,6 @@
       variant="text"
       onclick={() => {
         dialogOpen = false;
-        hotServer = undefined;
       }}
     >
       Cancel
