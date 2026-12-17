@@ -5,11 +5,20 @@ import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, type Entry } from "@zip.
 import { classKey, hasEntryData, isClassPath, type LoadedEntry } from "$lib/zipEntries";
 
 export type Decompiler = "vf" | "cfr" | "procyon";
-export type Request = { decompiler: Decompiler; jar: ArrayBuffer; target?: string };
-export type Response = { ok: true; results: Record<string, string> } | { ok: false; error: string };
+// target: just that class. first: the whole jar, starting with that class.
+export type Request = { decompiler: Decompiler; jar: ArrayBuffer; target?: string; first?: string };
+// A whole jar goes in batches, each sent back as it's done ("some"), so a jar that
+// runs out of time still shows what it got.
+export type Response =
+  | { ok: true; results: Record<string, string> }
+  | { ok: false; error: string }
+  | { some: Record<string, string> };
 
-// CFR prints its whole constant pool for every class it reads.
-console.log = () => {};
+// CFR prints its whole constant pool for every class it reads (console.info), and the
+// decompilers' stdout/stderr go to the console too. Across a whole jar that's millions of
+// messages, which Chrome holds onto until the tab runs out of memory. Errors come back
+// through postMessage instead.
+for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
 
 type Decompile = (
   names: string[],
@@ -46,11 +55,27 @@ onmessage = async ({ data }: MessageEvent<Request>) => {
     const source = async (name: string) =>
       (await classes.get(name)?.getData(new Uint8ArrayWriter())) || null;
 
-    // Inner classes come out inside their outer class.
-    const names = data.target ? [data.target] : [...classes.keys()];
     const decompile = await loadDecompiler(data.decompiler);
-    const results = await decompile(names, { source, options: {} });
-    postMessage({ ok: true, results } satisfies Response);
+    if (data.target) {
+      const results = await decompile([data.target], { source, options: {} });
+      postMessage({ ok: true, results } satisfies Response);
+      return;
+    }
+    // Sorted so inner classes share a batch with their outer class, which they come out inside.
+    const names = [...classes.keys()].sort();
+    if (data.first && classes.has(data.first))
+      names.unshift(...names.splice(names.indexOf(data.first), 1));
+    const batch = data.decompiler == "procyon" ? 1 : 200;
+    for (let i = 0; i < names.length; i += batch) {
+      let some: Record<string, string>;
+      try {
+        some = await decompile(names.slice(i, i + batch), { source, options: {} });
+      } catch {
+        continue; // one bad class shouldn't sink the jar
+      }
+      postMessage({ some } satisfies Response);
+    }
+    postMessage({ ok: true, results: {} } satisfies Response); // all already sent
   } catch (e) {
     postMessage({ ok: false, error: String(e) } satisfies Response);
   }

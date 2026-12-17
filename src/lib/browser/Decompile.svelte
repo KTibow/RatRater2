@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const sessionCache = new Map<number, string>();
+</script>
+
 <script lang="ts">
   import iconMenu from "@ktibow/iconset-ic/outline-more-vert";
   import iconCode from "@ktibow/iconset-ic/outline-code";
@@ -28,7 +32,9 @@
   let decompiledContent: string | undefined;
   let showDecompiled = false;
   $: decompiledContent = contentIn
-    ? JSON.parse(localStorage["rr2DecompilationCache"] || "{}")[hash(contentIn)] || undefined
+    ? sessionCache.get(hash(contentIn)) ||
+      JSON.parse(localStorage["rr2DecompilationCache"] || "{}")[hash(contentIn)] ||
+      undefined
     : undefined;
   $: contentOut = (showDecompiled && decompiledContent) || undefined;
 
@@ -48,29 +54,28 @@
   };
 
   let snackbar: ReturnType<typeof Snackbar>;
-  const addToCache = (raw: string, decompiled: string) => {
-    const caches = JSON.parse(localStorage["rr2DecompilationCache"] || "{}");
-    caches[hash(raw)] = decompiled;
-    try {
-      localStorage["rr2DecompilationCache"] = JSON.stringify(caches);
-    } catch (e) {
-      localStorage.removeItem("rr2DecompilationCache");
-      console.error("failed to update cache", e);
-    }
-  };
   // Runs in a worker that's thrown away after, so a class that hangs the
   // decompiler can be stopped.
   const runWorker = (request: Request) =>
-    new Promise<Record<string, string>>((resolve, reject) => {
+    new Promise<{ results: Record<string, string>; partial: boolean }>((resolve, reject) => {
       const worker = new DecompileWorker();
-      const timeout = setTimeout(() => {
-        worker.terminate();
-        reject(new Error("timed out"));
-      }, 5 * 60_000);
+      const sofar: Record<string, string> = {};
+      const timeout = setTimeout(
+        () => {
+          worker.terminate();
+          if (Object.keys(sofar).length) resolve({ results: sofar, partial: true });
+          else reject(new Error("timed out"));
+        },
+        (request.target ? 5 : 10) * 60_000,
+      );
       worker.onmessage = ({ data }: MessageEvent<Response>) => {
+        if ("some" in data) {
+          Object.assign(sofar, data.some);
+          return;
+        }
         clearTimeout(timeout);
         worker.terminate();
-        if (data.ok) resolve(data.results);
+        if (data.ok) resolve({ results: { ...sofar, ...data.results }, partial: false });
         else reject(new Error(data.error));
       };
       worker.onerror = (e) => {
@@ -83,48 +88,57 @@
   const runDecompile = async () => {
     snackbar.show({ message: "Decompiling..." });
     const [decompiler, decompileScope] = decompileMethod.split("-") as [Decompiler, string],
-      pinnedRaw = contentIn as string,
       pinnedFile = $view.editorFile as string,
       { entries, data } = $file as Loaded;
     dialogOpen = false;
 
-    let results: Record<string, string>;
+    let results: Record<string, string>, partial: boolean;
     try {
-      results = await runWorker({
+      ({ results, partial } = await runWorker({
         decompiler,
         jar: data.slice(0),
         target: decompileScope == "single" ? classKey(pinnedFile) : undefined,
-      });
+        first: classKey(pinnedFile),
+      }));
     } catch (e) {
       snackbar.show({ message: "Failed to decompile" });
       console.error(e);
       return;
     }
 
-    if (decompileScope == "all") {
-      await Promise.all(
-        entries.map(async (entry) => {
-          if (!isClassPath(entry.filename)) return;
-          const decompiled = results[classKey(entry.filename)];
-          if (!decompiled) return;
-          addToCache(arrayBufferToBinaryString(await entry.arrayBuffer()), decompiled);
-          if (entry.filename == pinnedFile || entry.filename == "/" + pinnedFile) {
-            decompiledContent = decompiled;
-            showDecompiled = true;
-          }
-        }),
-      );
-    } else {
-      const decompiled = Object.values(results)[0];
-      if (!decompiled) {
-        snackbar.show({ message: "Failed to decompile" });
-        return;
-      }
-      decompiledContent = decompiled;
-      addToCache(pinnedRaw, decompiled);
-      showDecompiled = true;
+    // Results are keyed by class name; a single class may name itself anything.
+    const byKey =
+      decompileScope == "single" ? { [classKey(pinnedFile)]: Object.values(results)[0] } : results;
+    const caches = JSON.parse(localStorage["rr2DecompilationCache"] || "{}");
+    let found = false;
+    await Promise.all(
+      entries.map(async (entry) => {
+        if (!isClassPath(entry.filename)) return;
+        const decompiled = byKey[classKey(entry.filename)];
+        if (!decompiled) return;
+        const key = hash(arrayBufferToBinaryString(await entry.arrayBuffer()));
+        sessionCache.set(key, decompiled);
+        caches[key] = decompiled;
+        if (classKey(entry.filename) == classKey(pinnedFile)) {
+          decompiledContent = decompiled;
+          showDecompiled = found = true;
+        }
+      }),
+    );
+    try {
+      localStorage["rr2DecompilationCache"] = JSON.stringify(caches);
+    } catch (e) {
+      // A big jar won't fit; it stays in sessionCache until the tab closes.
+      localStorage.removeItem("rr2DecompilationCache");
+      console.error("failed to update cache", e);
     }
-    snackbar.show({ message: "Decompiled!" });
+    if (!found) {
+      snackbar.show({ message: "Failed to decompile" });
+      return;
+    }
+    snackbar.show({
+      message: partial ? "Ran out of time; decompiled part of the jar" : "Decompiled!",
+    });
   };
 
   let menuOpen = false;
